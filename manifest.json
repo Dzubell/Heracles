@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Site Safety",
+  "version": "0.4.0",
+  "minimum_chrome_version": "127",
+  "permissions": ["declarativeNetRequest", "storage", "webNavigation", "alarms", "webRequest", "unlimitedStorage"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html" },
+  "web_accessible_resources": [{ "resources": ["block.html"], "matches": ["<all_urls>"] }]
+}
