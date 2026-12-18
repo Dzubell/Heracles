@@ -148,6 +148,8 @@ export async function updateLists() {
   return { succeeded: [...succeeded.keys()], failed, urlRulesTruncated };
 }
 
+const escRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 // Redirect listed dangerous sites and URLs to the block page before any request is sent.
 export async function blockDomains(domains, urlEntries = []) {
   if (!domains?.length) throw new Error("blockDomains requires at least one domain");
@@ -164,7 +166,7 @@ export async function blockDomains(domains, urlEntries = []) {
     addRules.push({
       id: URL_RULE_BASE_ID + i,
       priority: 1,
-      condition: { urlFilter: `||${hostname}${path}`, regexFilter: "^.*$", resourceTypes: ["main_frame"] },
+      condition: { regexFilter: `^https?://([^/]+\\.)?${escRegex(hostname)}${escRegex(path)}`, resourceTypes: ["main_frame"] },
       action: { type: "redirect", redirect }
     });
   });

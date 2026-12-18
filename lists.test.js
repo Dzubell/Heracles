@@ -83,7 +83,8 @@ test("updateLists updates all feeds and removes stale entries without clear()", 
   assert.ok(!domains.includes("facebook.com"));
 
   const urlRule = mock.getRules().find(r => r.id >= 100);
-  assert.equal(urlRule.condition.urlFilter, "||facebook.com/scam-page");
+  assert.equal(urlRule.condition.regexFilter, "^https?://([^/]+\\.)?facebook\\.com/scam-page");
+  assert.equal(urlRule.condition.urlFilter, undefined);
 
   assert.equal((await lookup("https://facebook.com/scam-page")).length, 1);
   assert.equal((await lookup("https://facebook.com/home")).length, 0);

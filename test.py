@@ -49,7 +49,7 @@ with sync_playwright() as p:
     sw = c.service_workers[0] if c.service_workers else c.wait_for_event("serviceworker")
     pg = c.new_page()
     start = time.time()
-    while not sw.evaluate("async()=>!!(await chrome.storage.local.get('date:t'))['date:t'] && (await chrome.declarativeNetRequest.getDynamicRules())[0].condition.requestDomains.length>1"):
+    while not sw.evaluate("async()=>!!(await chrome.storage.local.get('date:t'))['date:t'] && ((await chrome.declarativeNetRequest.getDynamicRules()).find(r=>r.id===1)?.condition.requestDomains.length ?? 0)>1"):
         assert time.time() - start < 240, "lists never loaded"
         time.sleep(1)
     print(f"lists loaded in {time.time() - start:.0f}s")
