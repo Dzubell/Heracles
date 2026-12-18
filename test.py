@@ -73,7 +73,7 @@ with sync_playwright() as p:
     pg.goto("http://example.com/a?b=1"); pg.wait_for_timeout(500)
     assert "block.html#http://example.com/a?b=1" in pg.url, pg.url
     assert pg.is_disabled("#go")
-    pg.screenshot(path="/tmp/claude-0/block.png")
+    pg.screenshot(path=os.path.join(tempfile.gettempdir(), "block.png"))
     pg.check("#ack"); pg.click("#go"); pg.wait_for_url("http://example.com/a?b=1")
     pg.goto("http://example.com/next"); assert pg.url == "http://example.com/next", pg.url
     print("danger block + continue: ok")
