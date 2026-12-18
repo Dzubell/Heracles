@@ -3,7 +3,7 @@ import { lookup } from "./lists.js";
 const $ = id => document.getElementById(id);
 const target = location.hash.slice(1);
 const url = URL.parse(target);
-const hit = url && (await lookup(url.hostname)).find(h => h.level === "danger");
+const hit = url && (await lookup(target)).find(h => h.level === "danger");
 // Any web page can open or frame this one, so trust neither the address nor a framed click.
 const ok = window === window.top && url && /^https?:$/.test(url.protocol) && hit;
 

@@ -14,23 +14,41 @@ export const LISTS = {
 // Harmless reserved domains so the alerts can be tried without visiting a real bad site.
 const TEST = { d: "example.com", g: "example.org" };
 
+const MAX_URL_RULES = 5000;
+const URL_RULE_BASE_ID = 100;
+
 // One URL or host per line, no header.
-function parseUrls(text) {
-  const domains = text.split("\n").flatMap(line => {
-    const u = line.trim() && URL.parse(line.includes("://") ? line.trim() : "http://" + line.trim());
-    // shortcut: single-page entries (facebook.com/x) are skipped so whole platforms are not blocked; match full URLs if needed.
-    return u && u.pathname === "/" && !u.search && u.hostname.includes(".") ? u.hostname : [];
-  });
-  if (domains.length < 10000) throw new Error("incomplete list");
-  return domains;
+export function parseUrls(text) {
+  const domains = new Set();
+  const urlMap = new Map();
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const u = URL.parse(line.includes("://") ? line : "http://" + line);
+    if (!u || !u.hostname.includes(".")) continue;
+    const hostname = u.hostname.toLowerCase().replace(/\.$/, "");
+    if (u.pathname === "/" && !u.search) {
+      domains.add(hostname);
+    } else {
+      const path = u.pathname + u.search;
+      if (!urlMap.has(hostname)) urlMap.set(hostname, new Set());
+      urlMap.get(hostname).add(path);
+    }
+  }
+  const urlEntries = [];
+  for (const [hostname, paths] of urlMap) {
+    for (const path of paths) urlEntries.push({ hostname, path });
+  }
+  if (domains.size + urlEntries.length < 10000) throw new Error("incomplete list");
+  return { domains: [...domains], urlEntries };
 }
 
-function parse(text) {
-  const domains = text.split("\n").map(l => l.trim()).filter(l => /^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/.test(l));
+export function parse(text) {
+  const domains = text.split("\n").map(l => l.trim().toLowerCase()).filter(l => /^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/.test(l));
   const expected = Number(text.match(/^# Number of entries: (\d+)/m)?.[1]);
   // A short count means a cut-off or changed file: keep the old data instead.
   if (!expected || domains.length < expected * 0.99) throw new Error("incomplete list");
-  return domains;
+  return { domains, urlEntries: [] };
 }
 
 export async function updateLists() {
@@ -39,9 +57,9 @@ export async function updateLists() {
     const res = await fetch(url, { cache: "no-cache" });
     if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
     const text = await res.text();
-    const domains = (urls ? parseUrls : parse)(text);
+    const { domains, urlEntries } = (urls ? parseUrls : parse)(text);
     const date = text.match(/^# Last modified: (.*)$/m)?.[1] ?? `downloaded ${new Date().toISOString().slice(0, 10)}`;
-    return { kind, domains, date };
+    return { kind, domains, urlEntries, date };
   }));
 
   const succeeded = new Map();
@@ -63,16 +81,22 @@ export async function updateLists() {
 
   const existing = await chrome.storage.local.get(null);
   const danger = new Set([TEST.d]);
+  const dangerUrls = [];
   const toSet = {};
   const toRemove = [];
 
   for (const [kind, { level }] of entries) {
     const prefix = `${kind}:`;
+    const urlPrefix = `u:${kind}:`;
     const next = succeeded.get(kind);
     if (!next) {
       if (level === "danger") {
-        for (const key of Object.keys(existing)) {
+        for (const [key, val] of Object.entries(existing)) {
           if (key.startsWith(prefix)) danger.add(key.slice(prefix.length));
+          else if (key.startsWith(urlPrefix) && Array.isArray(val)) {
+            const hostname = key.slice(urlPrefix.length);
+            for (const path of val) dangerUrls.push({ hostname, path });
+          }
         }
       }
       continue;
@@ -85,64 +109,104 @@ export async function updateLists() {
       if (!existing[key]) toSet[key] = 1;
       if (level === "danger") danger.add(domain);
     }
+
+    const nextUrlGroups = new Map();
+    for (const { hostname, path } of next.urlEntries) {
+      if (!nextUrlGroups.has(hostname)) nextUrlGroups.set(hostname, []);
+      nextUrlGroups.get(hostname).push(path);
+      if (level === "danger") dangerUrls.push({ hostname, path });
+    }
+    for (const [hostname, paths] of nextUrlGroups) {
+      const key = `${urlPrefix}${hostname}`;
+      nextKeys.add(key);
+      toSet[key] = paths;
+    }
+
     for (const key of Object.keys(existing)) {
-      if (key.startsWith(prefix) && !nextKeys.has(key)) toRemove.push(key);
+      if ((key.startsWith(prefix) || key.startsWith(urlPrefix)) && !nextKeys.has(key)) toRemove.push(key);
     }
     toSet[`date:${kind}`] = next.date;
   }
 
+  const urlRulesTruncated = dangerUrls.length > MAX_URL_RULES;
+  const activeUrlRules = urlRulesTruncated ? dangerUrls.slice(0, MAX_URL_RULES) : dangerUrls;
+  if (urlRulesTruncated) console.warn(`Truncated URL rules to ${MAX_URL_RULES} of ${dangerUrls.length}`);
+
   // Apply DNR rules first so a DNR rejection never leaves storage ahead of active rules.
-  await blockDomains([...danger]);
+  await blockDomains([...danger], activeUrlRules);
 
   toSet.updateStatus = {
     lastAttemptAt: now,
     lastSuccessAt: now,
-    failedSources: failed.map(f => f.kind)
+    failedSources: failed.map(f => f.kind),
+    urlRulesTruncated
   };
   if (toRemove.length) await chrome.storage.local.remove(toRemove);
   await chrome.storage.local.set(toSet);
 
   if (failed.length) console.warn("Some list updates failed, kept cached data:", failed);
-  return { succeeded: [...succeeded.keys()], failed };
+  return { succeeded: [...succeeded.keys()], failed, urlRulesTruncated };
 }
 
-// Redirect listed dangerous sites to the block page before any request is sent.
-export const blockDomains = domains => {
+// Redirect listed dangerous sites and URLs to the block page before any request is sent.
+export async function blockDomains(domains, urlEntries = []) {
   if (!domains?.length) throw new Error("blockDomains requires at least one domain");
-  return chrome.declarativeNetRequest.updateDynamicRules({
-    removeRuleIds: [1],
-    addRules: [{
-      id: 1,
+  const existing = await chrome.declarativeNetRequest.getDynamicRules();
+  const removeRuleIds = [1, ...existing.filter(r => r.id >= URL_RULE_BASE_ID).map(r => r.id)];
+  const redirect = { regexSubstitution: chrome.runtime.getURL("block.html") + "#\\0" };
+  const addRules = [{
+    id: 1,
+    priority: 1,
+    condition: { regexFilter: "^.*$", requestDomains: domains, resourceTypes: ["main_frame"] },
+    action: { type: "redirect", redirect }
+  }];
+  urlEntries.forEach(({ hostname, path }, i) => {
+    addRules.push({
+      id: URL_RULE_BASE_ID + i,
       priority: 1,
-      condition: { regexFilter: "^.*$", requestDomains: domains, resourceTypes: ["main_frame"] },
-      action: { type: "redirect", redirect: { regexSubstitution: chrome.runtime.getURL("block.html") + "#\\0" } }
-    }]
+      condition: { urlFilter: `||${hostname}${path}`, regexFilter: "^.*$", resourceTypes: ["main_frame"] },
+      action: { type: "redirect", redirect }
+    });
   });
-};
+  return chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+}
 
-// Returns every list the host or a parent domain is on: [{ kind, name, reason, date }].
-export async function lookup(host) {
-  const parts = host.replace(/\.$/, "").split(".");
+// Returns every list the host, parent domain, or URL path is on: [{ kind, name, reason, date }].
+export async function lookup(hostOrUrl) {
+  const parsed = hostOrUrl.includes("://") ? URL.parse(hostOrUrl) : null;
+  const host = (parsed ? parsed.hostname : hostOrUrl).toLowerCase().replace(/\.$/, "");
+  if (!host) return [];
+  const path = parsed ? parsed.pathname + parsed.search : null;
+  const parts = host.split(".");
   const names = parts.slice(0, -1).map((_, i) => parts.slice(i).join("."));
   const kinds = Object.keys(LISTS);
-  const found = await chrome.storage.local.get(kinds.flatMap(k => [`date:${k}`, ...names.map(n => `${k}:${n}`)]));
+  const keys = kinds.flatMap(k => [`date:${k}`, ...(path ? [`u:${k}:${host}`] : []), ...names.map(n => `${k}:${n}`)]);
+  const found = await chrome.storage.local.get(keys);
   return kinds.flatMap(kind => {
     if (names.includes(TEST[kind])) return { kind, ...LISTS[kind], name: "built-in test entry", date: "n/a" };
-    return names.some(n => found[`${kind}:${n}`]) ? { kind, ...LISTS[kind], date: found[`date:${kind}`] } : [];
+    const domainHit = names.some(n => found[`${kind}:${n}`]);
+    const paths = path && found[`u:${kind}:${host}`];
+    const urlHit = Array.isArray(paths) && paths.some(p => path === p || path.startsWith(p));
+    return domainHit || urlHit ? { kind, ...LISTS[kind], date: found[`date:${kind}`] } : [];
   });
 }
 
-// Returns { host, hits: [{ reason, detail }] } when a page deserves a Warning, else null.
+// Returns { host, hits: [{ category, severity, reason, detail }] } when a page deserves a notice, else null.
 export async function warningFor(url, trackers = []) {
   const u = URL.parse(url);
   if (!u || !/^https?:$/.test(u.protocol)) return null;
   const host = u.hostname;
-  const hits = (await lookup(host)).filter(h => h.level === "warning")
-    .map(h => ({ reason: h.reason, detail: `${host} is on ${h.name}, list date ${h.date}.` }));
-  if (isInsecure(u)) hits.push({ reason: "This connection is not encrypted.", detail: "The address uses HTTP, not HTTPS." });
+  const hits = (await lookup(url)).filter(h => h.level === "warning")
+    .map(h => ({ category: "warning", severity: "warning", reason: h.reason, detail: `${host} is on ${h.name}, list date ${h.date}.` }));
+  if (isInsecure(u)) {
+    hits.push({ category: "insecure", severity: "info", reason: "This connection is not encrypted.", detail: "The address uses HTTP, not HTTPS." });
+  }
   const brand = lookalike(host);
-  if (brand) hits.push({ reason: `This address looks like ${brand} but is not it.`, detail: `${host} resembles ${brand}.` });
-  if (trackers.length >= TRACKER_LIMIT)
-    hits.push({ reason: "This site uses many trackers.", detail: `${trackers.length} ad or tracker domains: ${trackers.join(", ")}.` });
+  if (brand) {
+    hits.push({ category: "lookalike", severity: "warning", reason: `This address looks like ${brand.brand} but is not it.`, detail: `${host} resembles ${brand.brand} (${brand.reason}).` });
+  }
+  if (trackers.length >= TRACKER_LIMIT) {
+    hits.push({ category: "privacy", severity: "info", reason: "This site uses many trackers.", detail: `${trackers.length} ad or tracker domains: ${trackers.join(", ")}.` });
+  }
   return hits.length ? { host, hits } : null;
 }

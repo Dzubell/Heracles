@@ -1,6 +1,11 @@
 {
   "type": "module",
   "scripts": {
+    "build": "esbuild node_modules/tldts/dist/es6/index.js --bundle --format=esm --minify --outfile=vendor/tldts.js",
     "test": "node --test"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "tldts": "7.6.9"
   }
 }

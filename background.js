@@ -78,7 +78,7 @@ async function check(tabId) {
   }
   if (!tab.active) return;
   // A pop-up raised only by trackers opens once per site per browser session.
-  if (hit.hits.length === 1 && trackers.length && !await warningFor(url)) {
+  if (hit.hits.every(h => h.category === "privacy")) {
     if (shown.includes(hit.host) || popped.has(hit.host)) return;
     popped.add(hit.host);
     await chrome.storage.session.set({ shown: [...shown, hit.host] });

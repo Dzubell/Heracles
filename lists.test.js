@@ -64,7 +64,7 @@ test("updateLists updates all feeds and removes stale entries without clear()", 
   const mock = makeChromeMock({ "d:old-bad.com": 1, "date:d": "2026-01-01" });
   globalThis.chrome = mock.chrome;
   globalThis.fetch = makeFeedResponses();
-  const { updateLists } = await import("./lists.js");
+  const { updateLists, lookup, warningFor } = await import("./lists.js");
 
   const res = await updateLists();
   assert.equal(res.failed.length, 0);
@@ -72,13 +72,24 @@ test("updateLists updates all feeds and removes stale entries without clear()", 
   assert.equal(mock.local["d:old-bad.com"], undefined);
   assert.equal(mock.local["p:vn-phish.com"], 1);
   assert.equal(mock.local["p:facebook.com"], undefined);
+  assert.deepEqual(mock.local["u:p:facebook.com"], ["/scam-page"]);
   assert.equal(mock.local["date:d"], "2026-12-17");
+
   const domains = mock.getRules()[0].condition.requestDomains;
   assert.equal(domains.length, 10003);
   assert.ok(domains.includes("bad.com"));
   assert.ok(domains.includes("example.com"));
   assert.ok(domains.includes("vn-phish.com"));
   assert.ok(!domains.includes("facebook.com"));
+
+  const urlRule = mock.getRules().find(r => r.id >= 100);
+  assert.equal(urlRule.condition.urlFilter, "||facebook.com/scam-page");
+
+  assert.equal((await lookup("https://facebook.com/scam-page")).length, 1);
+  assert.equal((await lookup("https://facebook.com/home")).length, 0);
+
+  const w = await warningFor("http://g00gle.com/", Array.from({ length: 10 }, (_, i) => `t${i}.com`));
+  assert.deepEqual(w.hits.map(h => h.category), ["insecure", "lookalike", "privacy"]);
 });
 
 test("updateLists preserves cached danger domains when one feed fails", async () => {
