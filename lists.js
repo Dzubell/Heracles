@@ -34,33 +34,91 @@ function parse(text) {
 }
 
 export async function updateLists() {
-  const data = {};
-  const danger = [TEST.d];
-  for (const [kind, { url, urls, level }] of Object.entries(LISTS)) {
+  const entries = Object.entries(LISTS);
+  const results = await Promise.allSettled(entries.map(async ([kind, { url, urls }]) => {
     const res = await fetch(url, { cache: "no-cache" });
     if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
     const text = await res.text();
-    for (const domain of (urls ? parseUrls : parse)(text)) {
-      data[`${kind}:${domain}`] = 1;
-      if (level === "danger") danger.push(domain);
-    }
-    data[`date:${kind}`] = text.match(/^# Last modified: (.*)$/m)?.[1] ?? `downloaded ${new Date().toISOString().slice(0, 10)}`;
+    const domains = (urls ? parseUrls : parse)(text);
+    const date = text.match(/^# Last modified: (.*)$/m)?.[1] ?? `downloaded ${new Date().toISOString().slice(0, 10)}`;
+    return { kind, domains, date };
+  }));
+
+  const succeeded = new Map();
+  const failed = [];
+  results.forEach((result, i) => {
+    const [kind] = entries[i];
+    if (result.status === "fulfilled") succeeded.set(kind, result.value);
+    else failed.push({ kind, error: String(result.reason) });
+  });
+
+  const now = new Date().toISOString();
+  if (succeeded.size === 0) {
+    const { updateStatus = {} } = await chrome.storage.local.get("updateStatus");
+    await chrome.storage.local.set({
+      updateStatus: { ...updateStatus, lastAttemptAt: now, failedSources: failed.map(f => f.kind) }
+    });
+    throw new Error(`all list updates failed: ${failed.map(f => `${f.kind} (${f.error})`).join("; ")}`);
   }
-  await chrome.storage.local.clear();
-  await chrome.storage.local.set(data);
-  await blockDomains(danger);
+
+  const existing = await chrome.storage.local.get(null);
+  const danger = new Set([TEST.d]);
+  const toSet = {};
+  const toRemove = [];
+
+  for (const [kind, { level }] of entries) {
+    const prefix = `${kind}:`;
+    const next = succeeded.get(kind);
+    if (!next) {
+      if (level === "danger") {
+        for (const key of Object.keys(existing)) {
+          if (key.startsWith(prefix)) danger.add(key.slice(prefix.length));
+        }
+      }
+      continue;
+    }
+
+    const nextKeys = new Set();
+    for (const domain of next.domains) {
+      const key = `${prefix}${domain}`;
+      nextKeys.add(key);
+      if (!existing[key]) toSet[key] = 1;
+      if (level === "danger") danger.add(domain);
+    }
+    for (const key of Object.keys(existing)) {
+      if (key.startsWith(prefix) && !nextKeys.has(key)) toRemove.push(key);
+    }
+    toSet[`date:${kind}`] = next.date;
+  }
+
+  // Apply DNR rules first so a DNR rejection never leaves storage ahead of active rules.
+  await blockDomains([...danger]);
+
+  toSet.updateStatus = {
+    lastAttemptAt: now,
+    lastSuccessAt: now,
+    failedSources: failed.map(f => f.kind)
+  };
+  if (toRemove.length) await chrome.storage.local.remove(toRemove);
+  await chrome.storage.local.set(toSet);
+
+  if (failed.length) console.warn("Some list updates failed, kept cached data:", failed);
+  return { succeeded: [...succeeded.keys()], failed };
 }
 
 // Redirect listed dangerous sites to the block page before any request is sent.
-export const blockDomains = (domains = [TEST.d]) => chrome.declarativeNetRequest.updateDynamicRules({
-  removeRuleIds: [1],
-  addRules: [{
-    id: 1,
-    priority: 1,
-    condition: { regexFilter: "^.*$", requestDomains: domains, resourceTypes: ["main_frame"] },
-    action: { type: "redirect", redirect: { regexSubstitution: chrome.runtime.getURL("block.html") + "#\\0" } }
-  }]
-});
+export const blockDomains = domains => {
+  if (!domains?.length) throw new Error("blockDomains requires at least one domain");
+  return chrome.declarativeNetRequest.updateDynamicRules({
+    removeRuleIds: [1],
+    addRules: [{
+      id: 1,
+      priority: 1,
+      condition: { regexFilter: "^.*$", requestDomains: domains, resourceTypes: ["main_frame"] },
+      action: { type: "redirect", redirect: { regexSubstitution: chrome.runtime.getURL("block.html") + "#\\0" } }
+    }]
+  });
+};
 
 // Returns every list the host or a parent domain is on: [{ kind, name, reason, date }].
 export async function lookup(host) {
